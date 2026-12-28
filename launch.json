@@ -1,0 +1,10 @@
+{
+  "kind": "evm_contracts",
+  "contracts": [
+    {
+      "contract": "TimeLockMerkleDropH02",
+      "constructorArgs": []
+    }
+  ],
+  "notes": "TimeLockMerkleDropH02 (TLMD02) records one claim per index on Sepolia from 2026-12-30T19:00:00Z inclusive to 2026-12-31T19:00:00Z exclusive. The contract fixes the Merkle root, window and owner at compile time. Anyone can claim an unused index because the proof binds neither the caller nor the index, and the root itself verifies with an empty proof. Claims record the caller, leaf and timestamp without fees, token issuance or payouts. Only the fixed launch owner can sweep the native ETH balance at or after expiry. The contract has no pause or upgrade controls."
+}
