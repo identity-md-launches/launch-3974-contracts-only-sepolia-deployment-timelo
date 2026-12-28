@@ -8,7 +8,7 @@ import {MerkleTreeLib} from "./MerkleTreeLib.sol";
 /// @notice Shared set-up for the drop's tests.
 ///
 /// The production `MERKLE_ROOT` is a constant and the leaves behind it are not part of this repository,
-/// so no multi-level proof against it can be built here. Tests that need real proofs therefore run the
+/// so no proof against it can be built here. Tests that need a successful claim therefore run the
 /// production runtime bytecode with one change only: every occurrence of the 32-byte production root is
 /// replaced by the root of a small test tree (`_deployWithRoot`). Everything else, every opcode and
 /// every other constant, is the code that gets deployed.
@@ -21,20 +21,55 @@ abstract contract DropFixture is Test {
     /// @dev Seven leaves: an odd count, so the tree has a node without a sibling and proofs of two lengths.
     uint256 internal constant LEAF_COUNT = 7;
 
+    /// @dev Number of leaf forms the drop accepts for one (index, claimant); see `_boundLeaf`.
+    uint256 internal constant ENCODINGS = 8;
+
+    address internal alice = makeAddr("alice");
+    address internal bob = makeAddr("bob");
+
+    /// @dev `leaves[p]` is the leaf of index `leafIndexes[p]` for the account `leafClaimants[p]`.
     bytes32[] internal leaves;
+    uint256[] internal leafIndexes;
+    address[] internal leafClaimants;
     bytes32 internal treeRoot;
 
+    /// @dev Position p holds the leaf of index p, in OpenZeppelin's standard form (encoding 0).
+    /// Alice owns indexes 0..3 and bob 4..6.
     function _buildTree() internal {
         delete leaves;
+        delete leafIndexes;
+        delete leafClaimants;
         for (uint256 i; i < LEAF_COUNT; ++i) {
-            leaves.push(_leafFor(i));
+            address claimant = i < 4 ? alice : bob;
+            leaves.push(_boundLeaf(0, i, claimant));
+            leafIndexes.push(i);
+            leafClaimants.push(claimant);
         }
         treeRoot = MerkleTreeLib.root(leaves);
     }
 
-    /// @dev A double-hashed leaf in the style of OpenZeppelin's standard trees.
-    function _leafFor(uint256 position) internal pure returns (bytes32) {
-        return keccak256(bytes.concat(keccak256(abi.encode(uint8(2), position, "simsanta hour 02 test leaf"))));
+    /// @dev Replaces the leaf at `position` with the leaf of (`index`, `claimant`) and recomputes the root.
+    function _setLeaf(uint256 position, uint256 encoding, uint256 index, address claimant) internal {
+        leaves[position] = _boundLeaf(encoding, index, claimant);
+        leafIndexes[position] = index;
+        leafClaimants[position] = claimant;
+        treeRoot = MerkleTreeLib.root(leaves);
+    }
+
+    /// @dev The eight leaf forms of one (index, claimant), written out independently of the contract.
+    /// 0..3 hash twice, 4..7 once; within each group: abi.encode(index, claimant),
+    /// abi.encode(claimant, index), abi.encodePacked(index, claimant), abi.encodePacked(claimant, index).
+    /// Encoding 0 is the leaf of `StandardMerkleTree.of(values, ["uint256", "address"])`.
+    function _boundLeaf(uint256 encoding, uint256 index, address claimant) internal pure returns (bytes32) {
+        require(encoding < ENCODINGS, "no such encoding");
+        uint256 form = encoding % 4;
+        bytes memory preimage;
+        if (form == 0) preimage = abi.encode(index, claimant);
+        else if (form == 1) preimage = abi.encode(claimant, index);
+        else if (form == 2) preimage = abi.encodePacked(index, claimant);
+        else preimage = abi.encodePacked(claimant, index);
+        bytes32 once = keccak256(preimage);
+        return encoding < 4 ? keccak256(bytes.concat(once)) : once;
     }
 
     function _proofFor(uint256 position) internal view returns (bytes32[] memory) {

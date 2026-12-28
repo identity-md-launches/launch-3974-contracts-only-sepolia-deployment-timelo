@@ -8,10 +8,11 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 /// @notice Hour 02 of 24 of the Secret Santa (#simsanta) hourly Time-Lock Merkle Drop for cee.wtf:
 /// "Hour 02 — Shepard Ascending: Twelve Semitones Without a Ceiling".
 ///
-/// A non-token, time-locked Merkle claim vault. During one fixed 24-hour window anyone who presents a
-/// node of the tree committed to by `MERKLE_ROOT` records a claim for an index. A claim transfers
-/// nothing: it marks the index in a bitmap, stores who claimed it, with which leaf and when, and emits
-/// `DropClaimed`. The contract mints no token, charges no fee, cannot be paused and cannot be upgraded.
+/// A non-token, time-locked Merkle claim vault. During one fixed 24-hour window the account a leaf of
+/// the tree committed to by `MERKLE_ROOT` was built for records its claim of that leaf's index. A claim
+/// transfers nothing: it marks the index in a bitmap, stores who claimed it, with which leaf and when,
+/// and emits `DropClaimed`. The contract mints no token, charges no fee, cannot be paused and cannot be
+/// upgraded.
 ///
 /// @dev Every parameter is a compile-time constant, so the constructor takes no arguments and never
 /// reads `block.timestamp`: the contract can be deployed before, during or after the window.
@@ -19,10 +20,11 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 /// The only privileged action is `sweepAfterExpiry`, which lets `OWNER` move whatever native ETH the
 /// contract holds once the window has closed. `OWNER` is a constant and cannot be changed or renounced.
 ///
-/// Trust model of `claim` (see README, "Security notes"): the caller supplies the leaf hash itself, so
-/// the contract proves only that `leaf` is a node of the committed tree. It does NOT bind the leaf to
-/// `index` or to `msg.sender`. Whatever meaning a claim has must come from how the tree was built and
-/// from how the published records are read.
+/// Trust model of `claim` (see README, "Leaf encoding" and "Security notes"): the caller supplies the
+/// leaf hash, and the contract checks two things about it. It is a node of the committed tree
+/// (`verifyLeaf`), and it is a hash of this claim's own `index` and `msg.sender` (`isBoundLeaf`). A leaf
+/// and proof copied from someone else's transaction, an inner node, or the root itself therefore record
+/// nothing for anyone but the account and index the leaf was built for.
 contract TimeLockMerkleDropH02 is ReentrancyGuard {
     // ─────────────────────────────────────────────── constants ───────────────────────────────────────────────
 
@@ -77,7 +79,8 @@ contract TimeLockMerkleDropH02 is ReentrancyGuard {
     error DropExpired();
     /// @notice The index has already been claimed.
     error AlreadyClaimed();
-    /// @notice `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` is false.
+    /// @notice `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` is false, or `leaf` is not a leaf of the
+    /// claim's own `index` and caller (`isBoundLeaf(leaf, index, msg.sender)` is false).
     error InvalidProof();
     /// @notice The caller of `sweepAfterExpiry` is not `OWNER`.
     error NotOwner();
@@ -132,17 +135,48 @@ contract TimeLockMerkleDropH02 is ReentrancyGuard {
     }
 
     /// @notice Whether `proof` proves `leaf` against `MERKLE_ROOT`, by OpenZeppelin's sorted-pair rule.
-    /// @dev True for every node of the tree, the root itself (with an empty proof) included.
+    /// @dev True for every node of the tree, the root itself (with an empty proof) included. This is
+    /// membership only: `claim` also requires `isBoundLeaf(leaf, index, msg.sender)`.
     function verifyLeaf(bytes32 leaf, bytes32[] calldata proof) public pure returns (bool) {
         return MerkleProof.verify(proof, MERKLE_ROOT, leaf);
+    }
+
+    /// @notice Whether `leaf` is a leaf of exactly this `index` and this `claimant`: the keccak256, taken
+    /// once or twice, of the pair in either order, ABI-encoded or packed. These are the eight forms:
+    ///
+    ///   keccak256(P)  or  keccak256(bytes.concat(keccak256(P)))  with P one of
+    ///   abi.encode(index, claimant), abi.encode(claimant, index),
+    ///   abi.encodePacked(index, claimant), abi.encodePacked(claimant, index)
+    ///
+    /// The double hash of `abi.encode(index, claimant)` is the leaf OpenZeppelin's merkle-tree library
+    /// produces for `StandardMerkleTree.of(values, ["uint256", "address"])`.
+    /// @dev The tree behind `MERKLE_ROOT` uses one of these forms and the contract does not need to know
+    /// which: every form commits to both values, so whichever matches, the leaf belongs to this index
+    /// and this account. The two field orders hash the same bytes for two different pairs only when the
+    /// second pair's address is made of the first pair's index bytes (its low or high 20 bytes); for
+    /// indexes that are counters, those are the zero address and addresses nobody holds a key for.
+    function isBoundLeaf(bytes32 leaf, uint256 index, address claimant) public pure returns (bool) {
+        return _isHashOf(leaf, keccak256(abi.encode(index, claimant)))
+            || _isHashOf(leaf, keccak256(abi.encode(claimant, index)))
+            || _isHashOf(leaf, keccak256(abi.encodePacked(index, claimant)))
+            || _isHashOf(leaf, keccak256(abi.encodePacked(claimant, index)));
+    }
+
+    /// @dev `leaf` is `inner` itself (single hash) or the keccak256 of it (double hash).
+    function _isHashOf(bytes32 leaf, bytes32 inner) private pure returns (bool) {
+        return leaf == inner || leaf == keccak256(bytes.concat(inner));
     }
 
     // ───────────────────────────────────────────────── claim ─────────────────────────────────────────────────
 
     /// @notice Records the caller's claim of `index` with `leaf`.
     /// @dev Checks run in this order: `NotYetUnlocked`, `DropExpired`, `AlreadyClaimed`, `InvalidProof`.
+    /// `InvalidProof` covers both halves of the proof: `leaf` must be in the tree, and it must be a leaf
+    /// of this `index` and of `msg.sender` (`isBoundLeaf`). Without the second half the public root with
+    /// an empty proof, or a leaf and proof copied from another account's transaction, would record any
+    /// index for any caller and lock the index's own claimant out.
     /// Makes no external call and moves no value.
-    /// @param index The index to mark as claimed. Any `uint256`; each can be claimed once.
+    /// @param index The index the leaf was built for. Each can be claimed once, by the leaf's account.
     /// @param leaf The leaf hash, exactly as it sits in the tree (it is not hashed again here).
     /// @param proof Sibling hashes from the leaf up to `MERKLE_ROOT`.
     function claim(uint256 index, bytes32 leaf, bytes32[] calldata proof) external {
@@ -150,6 +184,7 @@ contract TimeLockMerkleDropH02 is ReentrancyGuard {
         if (block.timestamp >= EXPIRES_AT) revert DropExpired();
         if (isClaimed(index)) revert AlreadyClaimed();
         if (!MerkleProof.verify(proof, MERKLE_ROOT, leaf)) revert InvalidProof();
+        if (!isBoundLeaf(leaf, index, msg.sender)) revert InvalidProof();
 
         // Casting to uint64 is safe: inside the window block.timestamp < EXPIRES_AT < 2**64.
         // forge-lint: disable-next-line(unsafe-typecast)

@@ -39,11 +39,23 @@ contract ReentrantSweeper {
 contract TimeLockMerkleDropH02Test is DropFixture {
     TimeLockMerkleDropH02 internal drop;
 
-    address internal alice = makeAddr("alice");
-    address internal bob = makeAddr("bob");
+    address internal mallory = makeAddr("mallory");
 
     function setUp() public {
         drop = _deployProduction();
+    }
+
+    /// @dev No claim can succeed against the production root here (its leaves are not in this
+    /// repository), so tests that need a recorded claim use the production runtime on the fixture's
+    /// tree: alice's claim of index 0, made at `time`.
+    function _dropWithAliceClaim(uint256 time) internal returns (TimeLockMerkleDropH02 patched) {
+        _buildTree();
+        patched = _deployWithRoot(treeRoot);
+        bytes32[] memory proof = _proofFor(0);
+        vm.warp(time);
+        vm.prank(alice);
+        patched.claim(0, leaves[0], proof);
+        _assertRecord(patched, 0, alice, leaves[0], time);
     }
 
     // ───────────────────────────────────── deployment & constants ─────────────────────────────────────
@@ -70,9 +82,9 @@ contract TimeLockMerkleDropH02Test is DropFixture {
     }
 
     function test_totalSupply_staysZeroAfterAClaim() public {
-        vm.warp(UNLOCK_AT);
-        drop.claim(1, PRODUCTION_ROOT, new bytes32[](0));
-        assertEq(drop.totalSupply(), 0);
+        TimeLockMerkleDropH02 patched = _dropWithAliceClaim(UNLOCK_AT);
+        assertTrue(patched.isClaimed(0));
+        assertEq(patched.totalSupply(), 0);
     }
 
     function test_owner_isTheLaunchOwnerNotTheDeployer() public view {
@@ -172,7 +184,8 @@ contract TimeLockMerkleDropH02Test is DropFixture {
 
     /// @dev OpenZeppelin's verification folds the proof over the leaf and compares with the root, so the
     /// root with an empty proof always verifies. It is the one proof against the production root that
-    /// can be written without the tree, and it is used below to exercise the unmodified contract.
+    /// can be written without the tree. `verifyLeaf` reports it as the brief defines the view; `claim`
+    /// refuses it below, because the root is not a leaf of any index and caller.
     function test_verifyLeaf_rootWithEmptyProofVerifies() public view {
         assertTrue(drop.verifyLeaf(PRODUCTION_ROOT, new bytes32[](0)));
     }
@@ -197,24 +210,59 @@ contract TimeLockMerkleDropH02Test is DropFixture {
         _assertUnclaimed(drop, 0);
     }
 
-    function test_claim_production_succeedsExactlyAtUnlock() public {
+    /// @dev The contract exactly as deployed: the public root with an empty proof records nothing, at
+    /// the first second of the window and at the last, for any index and from any account.
+    function test_claim_production_publicRootRecordsNothingAtUnlock() public {
         vm.warp(UNLOCK_AT);
-        vm.expectEmit(true, true, true, true, address(drop));
-        emit TimeLockMerkleDropH02.DropClaimed(2, 7, alice, PRODUCTION_ROOT, uint64(UNLOCK_AT));
-        vm.prank(alice);
+        vm.expectRevert(TimeLockMerkleDropH02.InvalidProof.selector);
+        vm.prank(mallory);
         drop.claim(7, PRODUCTION_ROOT, new bytes32[](0));
-
-        assertTrue(drop.isClaimed(7));
-        _assertRecord(drop, 7, alice, PRODUCTION_ROOT, UNLOCK_AT);
+        _assertUnclaimed(drop, 7);
     }
 
-    function test_claim_production_succeedsOneSecondBeforeExpiry() public {
+    function test_claim_production_publicRootRecordsNothingOneSecondBeforeExpiry() public {
         vm.warp(EXPIRES_AT - 1);
-        vm.prank(bob);
+        vm.expectRevert(TimeLockMerkleDropH02.InvalidProof.selector);
+        vm.prank(mallory);
         drop.claim(7, PRODUCTION_ROOT, new bytes32[](0));
+        _assertUnclaimed(drop, 7);
+    }
 
-        assertTrue(drop.isClaimed(7));
-        _assertRecord(drop, 7, bob, PRODUCTION_ROOT, EXPIRES_AT - 1);
+    function test_claim_production_noIndexCanBeTakenWithPublicData() public {
+        uint256[6] memory indexes = [uint256(0), 1, 255, 256, 777, type(uint256).max];
+        address[4] memory callers = [mallory, alice, OWNER, address(this)];
+        bytes32[] memory empty = new bytes32[](0);
+        bytes32[] memory rootAsProof = new bytes32[](1);
+        rootAsProof[0] = PRODUCTION_ROOT;
+
+        vm.warp(UNLOCK_AT);
+        for (uint256 i; i < indexes.length; ++i) {
+            for (uint256 c; c < callers.length; ++c) {
+                vm.expectRevert(TimeLockMerkleDropH02.InvalidProof.selector);
+                vm.prank(callers[c]);
+                drop.claim(indexes[i], PRODUCTION_ROOT, empty);
+
+                // The caller's own, correctly formed leaf is not in the tree just because they say so.
+                bytes32 ownLeaf = _boundLeaf(0, indexes[i], callers[c]);
+                vm.expectRevert(TimeLockMerkleDropH02.InvalidProof.selector);
+                vm.prank(callers[c]);
+                drop.claim(indexes[i], ownLeaf, empty);
+                vm.expectRevert(TimeLockMerkleDropH02.InvalidProof.selector);
+                vm.prank(callers[c]);
+                drop.claim(indexes[i], ownLeaf, rootAsProof);
+            }
+            _assertUnclaimed(drop, indexes[i]);
+        }
+    }
+
+    function testFuzz_claim_production_publicRootRecordsNothing(uint256 index, address caller, uint256 timestamp)
+        public
+    {
+        vm.warp(bound(timestamp, UNLOCK_AT, EXPIRES_AT - 1));
+        vm.expectRevert(TimeLockMerkleDropH02.InvalidProof.selector);
+        vm.prank(caller);
+        drop.claim(index, PRODUCTION_ROOT, new bytes32[](0));
+        _assertUnclaimed(drop, index);
     }
 
     function test_claim_production_revertsExactlyAtExpiry() public {
@@ -224,17 +272,19 @@ contract TimeLockMerkleDropH02Test is DropFixture {
         _assertUnclaimed(drop, 0);
     }
 
-    function test_claim_production_revertsOnDuplicate() public {
-        vm.warp(UNLOCK_AT);
-        vm.prank(alice);
-        drop.claim(7, PRODUCTION_ROOT, new bytes32[](0));
+    function test_claim_revertsOnDuplicate() public {
+        TimeLockMerkleDropH02 patched = _dropWithAliceClaim(UNLOCK_AT);
+        bytes32[] memory proof = _proofFor(0);
 
         vm.warp(UNLOCK_AT + 1 hours);
         vm.expectRevert(TimeLockMerkleDropH02.AlreadyClaimed.selector);
+        vm.prank(alice);
+        patched.claim(0, leaves[0], proof);
+        vm.expectRevert(TimeLockMerkleDropH02.AlreadyClaimed.selector);
         vm.prank(bob);
-        drop.claim(7, PRODUCTION_ROOT, new bytes32[](0));
+        patched.claim(0, leaves[0], proof);
 
-        _assertRecord(drop, 7, alice, PRODUCTION_ROOT, UNLOCK_AT);
+        _assertRecord(patched, 0, alice, leaves[0], UNLOCK_AT);
     }
 
     function testFuzz_claim_production_revertsOnInvalidProof(
@@ -281,11 +331,15 @@ contract TimeLockMerkleDropH02Test is DropFixture {
     }
 
     function test_claim_paysNothingOut() public {
-        vm.deal(address(drop), 5 ether);
+        _buildTree();
+        TimeLockMerkleDropH02 patched = _deployWithRoot(treeRoot);
+        vm.deal(address(patched), 5 ether);
+        bytes32[] memory proof = _proofFor(0);
         vm.warp(UNLOCK_AT);
         vm.prank(alice);
-        drop.claim(0, PRODUCTION_ROOT, new bytes32[](0));
-        assertEq(address(drop).balance, 5 ether);
+        patched.claim(0, leaves[0], proof);
+        assertTrue(patched.isClaimed(0));
+        assertEq(address(patched).balance, 5 ether);
         assertEq(alice.balance, 0);
     }
 
@@ -426,17 +480,16 @@ contract TimeLockMerkleDropH02Test is DropFixture {
     }
 
     function test_sweep_leavesClaimRecordsUntouched() public {
-        vm.warp(UNLOCK_AT + 5);
-        vm.prank(alice);
-        drop.claim(42, PRODUCTION_ROOT, new bytes32[](0));
+        TimeLockMerkleDropH02 patched = _dropWithAliceClaim(UNLOCK_AT + 5);
 
-        vm.deal(address(drop), 1 ether);
+        vm.deal(address(patched), 1 ether);
         vm.warp(EXPIRES_AT);
         vm.prank(OWNER);
-        drop.sweepAfterExpiry(payable(bob));
+        patched.sweepAfterExpiry(payable(bob));
 
-        assertTrue(drop.isClaimed(42));
-        _assertRecord(drop, 42, alice, PRODUCTION_ROOT, UNLOCK_AT + 5);
+        assertEq(bob.balance, 1 ether);
+        assertTrue(patched.isClaimed(0));
+        _assertRecord(patched, 0, alice, leaves[0], UNLOCK_AT + 5);
     }
 
     function testFuzz_sweep_revertsForAnyNonOwner(address caller, uint256 timestamp, address payable to) public {
