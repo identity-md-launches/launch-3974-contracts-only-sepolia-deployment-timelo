@@ -1,0 +1,41 @@
+[profile.default]
+src = "src"
+test = "test"
+out = "out"
+cache_path = "cache"
+libs = ["lib"]
+remappings = [
+    "forge-std/=lib/forge-std/src/",
+    "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
+]
+
+# Compiler: pinned by version (never by path). The launch platform's protected deployment
+# checks are written for exactly 0.8.26; the contract source itself is `^0.8.24`.
+solc = "0.8.26"
+evm_version = "cancun"
+optimizer = true
+optimizer_runs = 200
+via_ir = false
+
+# The launch compares deployed bytes without the metadata hash.
+bytecode_hash = "none"
+
+# No ffi, no filesystem permissions, no environment access in tests.
+ffi = false
+
+[fuzz]
+runs = 512
+
+[invariant]
+runs = 48
+depth = 64
+fail_on_revert = true
+
+[lint]
+# The contract is a time lock: comparing block.timestamp with its two fixed bounds is its purpose.
+# A proposer can shift a block's timestamp by seconds, which only moves the edges of a 24-hour
+# window by as much (README, "Security notes").
+exclude_lints = ["block-timestamp"]
+
+[fmt]
+line_length = 120
