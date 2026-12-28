@@ -4,18 +4,24 @@ pragma solidity ^0.8.24;
 import {Test} from "forge-std/Test.sol";
 import {TimeLockMerkleDropH02} from "../src/TimeLockMerkleDropH02.sol";
 import {DropFixture} from "./utils/DropFixture.sol";
+import {MerkleTreeLib} from "./utils/MerkleTreeLib.sol";
 import {Boomerang, CallbackRecipient, ForceFeeder, Refuser} from "./utils/Recipients.sol";
 
-/// @dev Random claims, deposits, forced ETH and sweeps to hostile recipients, on the unmodified contract.
-/// Every call's result is predicted from the brief before the call is made.
+/// @dev Random claims, deposits, forced ETH and sweeps to hostile recipients. Every call's result is
+/// predicted from the brief before the call is made. The claims come from a tree of one leaf per entry
+/// of `indexes`, each for its own account and in one of the eight leaf forms. `onTree` says whether that
+/// tree is the one the drop commits to: if it is not, no claim may ever succeed.
 contract ProductionHandler is Test {
     uint256 internal constant UNLOCK_AT = 1_798_657_200;
     uint256 internal constant EXPIRES_AT = 1_798_743_600;
-    bytes32 internal constant ROOT = 0x2789c1024f4c00c579c435adf278769e2c8b386d15c0f19fdaf6175cc9311923;
     address internal constant OWNER = 0x293a101C65A367263141E0F354f1c6fCD190CEf3;
 
     TimeLockMerkleDropH02 public immutable drop;
+    bool public immutable onTree;
 
+    /// @dev `leaves[i]` is the leaf of `indexes[i]` for the account `claimants[i]`.
+    bytes32[] internal leaves;
+    address[] public claimants;
     /// @dev Both ends of the first words and of the last one, and indexes half a word apart.
     uint256[] public indexes;
     /// @dev Everywhere a sweep may be aimed; the last two are never valid.
@@ -27,14 +33,22 @@ contract ProductionHandler is Test {
     /// @dev Hash of the record at the moment its claim succeeded; zero while unclaimed.
     mapping(uint256 index => bytes32) public firstRecord;
     uint256 public claims;
+    uint256 public refusedProofs;
     uint256 public ethIn;
     uint256 public sweeps;
     uint256 public refusedSweeps;
 
-    constructor(TimeLockMerkleDropH02 drop_) {
+    constructor(
+        TimeLockMerkleDropH02 drop_,
+        uint256[] memory indexes_,
+        address[] memory claimants_,
+        bytes32[] memory leaves_
+    ) {
         drop = drop_;
-        uint256 max = type(uint256).max;
-        indexes = [uint256(0), 1, 254, 255, 256, 257, 511, 512, max - 256, max - 255, max - 1, max, 128, 384, max - 128];
+        indexes = indexes_;
+        claimants = claimants_;
+        leaves = leaves_;
+        onTree = drop_.MERKLE_ROOT() == MerkleTreeLib.root(leaves_);
         recipients = [
             makeAddr("plain wallet"),
             OWNER,
@@ -74,27 +88,42 @@ contract ProductionHandler is Test {
         vm.warp(clock);
     }
 
-    function claim(uint256 pick, address claimant, bool validProof) external {
+    /// @dev `mode` 0..2: the honest claim. 3: its calldata resent by `stranger`. 4: the public root with an
+    /// empty proof, by `stranger`. 5: the claimant's own leaf used for the next index. 6: the claimant's
+    /// own claim with one bit of the leaf wrong.
+    function claim(uint256 pick, uint256 mode, address stranger) external {
         vm.warp(clock);
-        uint256 index = indexes[bound(pick, 0, indexes.length - 1)];
-        claimant = address(uint160(bound(uint160(claimant), 1, type(uint160).max)));
-        bytes32 leaf = validProof ? ROOT : keccak256(abi.encode(claimant));
+        pick = bound(pick, 0, indexes.length - 1);
+        mode = bound(mode, 0, 6);
+        uint256 index = indexes[pick];
+        address caller = claimants[pick];
+        bytes32 leaf = leaves[pick];
+        bytes32[] memory proof = MerkleTreeLib.proof(leaves, pick);
+        bool honest = mode < 3 || (mode == 3 && stranger == caller);
+        if (mode == 3 || mode == 4) caller = stranger;
+        if (mode == 4) {
+            leaf = drop.MERKLE_ROOT();
+            proof = new bytes32[](0);
+        }
+        if (mode == 5) index = indexes[(pick + 1) % indexes.length];
+        if (mode == 6) leaf ^= bytes32(uint256(1));
 
         bytes4 expected;
         if (clock < UNLOCK_AT) expected = TimeLockMerkleDropH02.NotYetUnlocked.selector;
         else if (clock >= EXPIRES_AT) expected = TimeLockMerkleDropH02.DropExpired.selector;
         else if (firstRecord[index] != 0) expected = TimeLockMerkleDropH02.AlreadyClaimed.selector;
-        else if (!validProof) expected = TimeLockMerkleDropH02.InvalidProof.selector;
+        else if (!honest || !onTree) expected = TimeLockMerkleDropH02.InvalidProof.selector;
 
-        vm.prank(claimant);
+        vm.prank(caller);
         (bool ok, bytes memory reason) =
-            address(drop).call(abi.encodeCall(TimeLockMerkleDropH02.claim, (index, leaf, new bytes32[](0))));
+            address(drop).call(abi.encodeCall(TimeLockMerkleDropH02.claim, (index, leaf, proof)));
         assertEq(ok, expected == bytes4(0), "claim outcome");
         if (!ok) {
             assertEq(reason, abi.encodePacked(expected), "claim error");
+            if (expected == TimeLockMerkleDropH02.InvalidProof.selector) ++refusedProofs;
             return;
         }
-        firstRecord[index] = keccak256(abi.encode(claimant, leaf, clock));
+        firstRecord[index] = keccak256(abi.encode(caller, leaf, clock));
         ++claims;
     }
 
@@ -144,16 +173,29 @@ contract ProductionHandler is Test {
     }
 }
 
-/// @notice Invariants over the bytecode exactly as deployed.
-/// forge-config: default.invariant.runs = 256
-/// forge-config: default.invariant.depth = 100
-contract TimeLockMerkleDropH02ProductionInvariantTest is DropFixture {
+/// @notice The invariants and the handler's tree. The two contracts below run them on the bytecode exactly
+/// as deployed, and on the same bytecode with the root of that tree.
+abstract contract DropInvariants is DropFixture {
     TimeLockMerkleDropH02 internal drop;
     ProductionHandler internal handler;
 
+    function _deployFor(bytes32 root) internal virtual returns (TimeLockMerkleDropH02);
+
     function setUp() public {
-        drop = _deployProduction();
-        handler = new ProductionHandler(drop);
+        uint256 max = type(uint256).max;
+        uint256[15] memory edges =
+            [uint256(0), 1, 254, 255, 256, 257, 511, 512, max - 256, max - 255, max - 1, max, 128, 384, max - 128];
+        uint256[] memory indexes = new uint256[](edges.length);
+        address[] memory claimants = new address[](edges.length);
+        bytes32[] memory tree = new bytes32[](edges.length);
+        for (uint256 i; i < edges.length; ++i) {
+            indexes[i] = edges[i];
+            claimants[i] = makeAddr(string.concat("claimant ", vm.toString(i)));
+            tree[i] = _boundLeaf(i % ENCODINGS, indexes[i], claimants[i]);
+        }
+        drop = _deployFor(MerkleTreeLib.root(tree));
+        handler = new ProductionHandler(drop, indexes, claimants, tree);
+
         bytes4[] memory selectors = new bytes4[](5);
         selectors[0] = ProductionHandler.wait_.selector;
         selectors[1] = ProductionHandler.goToEdge.selector;
@@ -225,25 +267,30 @@ contract TimeLockMerkleDropH02ProductionInvariantTest is DropFixture {
     }
 
     /// @dev A fixed walk through the handler, so the campaign above is known to reach claims, refusals and
-    /// every kind of sweep, not only calls that revert early.
-    function test_handler_reachesEveryPhase() public {
+    /// every kind of sweep, not only calls that revert early. `claimed` is how many of the two honest claims
+    /// made inside the window are recorded.
+    function _walk(uint256 claimed) internal {
         handler.deposit(10 ether, false);
         handler.deposit(6 ether, true);
-        handler.claim(0, address(0xA), true); // too early
+        handler.claim(0, 0, address(0xA)); // too early
         handler.sweep(0, address(0xB), true); // too early
         handler.goToEdge(1);
-        handler.claim(0, address(0xA), false); // bad proof
-        handler.claim(0, address(0xA), true);
-        handler.claim(0, address(0xB), true); // duplicate
+        for (uint256 mode = 3; mode <= 6; ++mode) {
+            handler.claim(0, mode, address(0xA)); // every dishonest claim
+        }
+        assertEq(handler.refusedProofs(), 4);
+        assertEq(handler.claims(), 0);
+        handler.claim(0, 0, address(0xA));
+        handler.claim(0, 0, address(0xA)); // duplicate, where the first was recorded
         handler.goToEdge(2);
-        handler.claim(11, address(0xB), true);
+        handler.claim(11, 0, address(0xB));
         handler.sweep(0, address(0xB), true); // one second early
-        assertEq(handler.claims(), 2);
+        assertEq(handler.claims(), claimed);
         assertEq(handler.sweeps(), 0);
         assertEq(handler.refusedSweeps(), 2);
 
         handler.goToEdge(3);
-        handler.claim(1, address(0xA), true); // expired
+        handler.claim(1, 0, address(0xA)); // expired
         handler.sweep(0, address(0xB), false); // stranger
         handler.sweep(2, address(0xB), true); // refuses ETH
         handler.sweep(5, address(0xB), true); // zero address
@@ -254,12 +301,46 @@ contract TimeLockMerkleDropH02ProductionInvariantTest is DropFixture {
         handler.sweep(0, address(0xB), true); // nothing left
         assertEq(handler.sweeps(), 2);
         assertEq(handler.refusedSweeps(), 7);
-        assertEq(handler.claims(), 2);
+        assertEq(handler.claims(), claimed);
 
         _checkEthConserved();
         _checkRecords();
         _checkBitCount();
         assertEq(handler.ethPaidOut(), 16 ether);
         assertEq(address(drop).balance, 0);
+    }
+}
+
+/// @notice The bytecode exactly as deployed. The leaves behind its root are not in this repository, so
+/// here every claim must be refused: the ETH side is what this campaign exercises.
+/// forge-config: default.invariant.runs = 256
+/// forge-config: default.invariant.depth = 100
+contract TimeLockMerkleDropH02ProductionInvariantTest is DropInvariants {
+    function _deployFor(bytes32) internal override returns (TimeLockMerkleDropH02) {
+        return _deployProduction();
+    }
+
+    function invariant_nothingIsRecordedWithoutALeafOfTheTree() public view {
+        assertEq(handler.claims(), 0);
+    }
+
+    function test_handler_reachesEveryPhase() public {
+        assertFalse(handler.onTree());
+        _walk(0);
+    }
+}
+
+/// @notice The same bytecode with the root of the handler's tree, whose indexes sit at the ends of the
+/// bitmap's words and of the uint256 range: here honest claims succeed.
+/// forge-config: default.invariant.runs = 256
+/// forge-config: default.invariant.depth = 100
+contract TimeLockMerkleDropH02EdgeInvariantTest is DropInvariants {
+    function _deployFor(bytes32 root) internal override returns (TimeLockMerkleDropH02) {
+        return _deployWithRoot(root);
+    }
+
+    function test_handler_reachesEveryPhase() public {
+        assertTrue(handler.onTree());
+        _walk(2);
     }
 }

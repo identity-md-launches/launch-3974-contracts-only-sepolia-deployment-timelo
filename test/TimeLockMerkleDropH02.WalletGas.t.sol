@@ -11,7 +11,6 @@ import {BookkeepingRecipient, Boomerang, CallbackRecipient, GasBurner} from "./u
 /// calls a person sends, `claim` and a plain ETH transfer, are held to the same rule.
 contract TimeLockMerkleDropH02WalletGasTest is DropFixture, WalletGas {
     TimeLockMerkleDropH02 internal drop;
-    address internal alice = makeAddr("alice");
 
     function setUp() public {
         _buildTree();
@@ -56,9 +55,11 @@ contract TimeLockMerkleDropH02WalletGasTest is DropFixture, WalletGas {
     /// @dev The second claim in a bitmap word costs less than the first; it must still do all its work.
     function test_walletGas_claimInAWordAlreadyInUse() public {
         vm.warp(UNLOCK_AT);
-        drop.claim(0, leaves[0], _proofFor(0));
+        bytes32[] memory proof = _proofFor(0);
+        vm.prank(alice);
+        drop.claim(0, leaves[0], proof);
         assertSameAtWalletGas(
-            alice, address(drop), abi.encodeCall(TimeLockMerkleDropH02.claim, (255, leaves[6], _proofFor(6)))
+            bob, address(drop), abi.encodeCall(TimeLockMerkleDropH02.claim, (6, leaves[6], _proofFor(6)))
         );
     }
 
@@ -97,13 +98,13 @@ contract TimeLockMerkleDropH02WalletGasTest is DropFixture, WalletGas {
 
         vm.prank(alice);
         (bool ok,) =
-            address(drop).call{gas: gasLimit}(abi.encodeCall(TimeLockMerkleDropH02.claim, (9, leaves[0], proof)));
+            address(drop).call{gas: gasLimit}(abi.encodeCall(TimeLockMerkleDropH02.claim, (0, leaves[0], proof)));
 
         if (ok) {
-            assertTrue(drop.isClaimed(9));
-            _assertRecord(drop, 9, alice, leaves[0], UNLOCK_AT);
+            assertTrue(drop.isClaimed(0));
+            _assertRecord(drop, 0, alice, leaves[0], UNLOCK_AT);
         } else {
-            _assertUnclaimed(drop, 9);
+            _assertUnclaimed(drop, 0);
         }
     }
 

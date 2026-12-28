@@ -13,9 +13,6 @@ import {Boomerang, CallbackRecipient, Create2Factory, ForceFeeder} from "./utils
 contract TimeLockMerkleDropH02AdversarialTest is DropFixture {
     TimeLockMerkleDropH02 internal drop;
 
-    address internal alice = makeAddr("alice");
-    address internal bob = makeAddr("bob");
-
     uint256 internal constant BITMAP_SLOT = 1;
     uint256 internal constant RECORDS_SLOT = 2;
 
@@ -27,9 +24,11 @@ contract TimeLockMerkleDropH02AdversarialTest is DropFixture {
         return new bytes32[](0);
     }
 
-    function _claimRoot(address claimant, uint256 index) internal {
-        vm.prank(claimant);
-        drop.claim(index, PRODUCTION_ROOT, _none());
+    /// @dev The production runtime on a tree of one leaf, alice's leaf of `index`. That leaf is the root,
+    /// so its valid proof is the empty one and any other failure in a test is the failure it is about.
+    function _dropForAlice(uint256 index) internal returns (TimeLockMerkleDropH02 single, bytes32 leaf) {
+        leaf = _boundLeaf(0, index, alice);
+        single = _deployWithRoot(leaf);
     }
 
     // ───────────────────────────────────────────── deployment ─────────────────────────────────────────────
@@ -65,6 +64,7 @@ contract TimeLockMerkleDropH02AdversarialTest is DropFixture {
     function test_abi_signaturesMatchTheBrief() public pure {
         assertEq(TimeLockMerkleDropH02.claim.selector, bytes4(keccak256("claim(uint256,bytes32,bytes32[])")));
         assertEq(TimeLockMerkleDropH02.verifyLeaf.selector, bytes4(keccak256("verifyLeaf(bytes32,bytes32[])")));
+        assertEq(TimeLockMerkleDropH02.isBoundLeaf.selector, bytes4(keccak256("isBoundLeaf(bytes32,uint256,address)")));
         assertEq(TimeLockMerkleDropH02.sweepAfterExpiry.selector, bytes4(keccak256("sweepAfterExpiry(address)")));
         assertEq(TimeLockMerkleDropH02.claimRecord.selector, bytes4(keccak256("claimRecord(uint256)")));
         assertEq(TimeLockMerkleDropH02.isClaimed.selector, bytes4(keccak256("isClaimed(uint256)")));
@@ -78,28 +78,32 @@ contract TimeLockMerkleDropH02AdversarialTest is DropFixture {
     }
 
     function test_claim_emitsExactlyOneLogWithTheBriefsLayout() public {
+        (TimeLockMerkleDropH02 single, bytes32 leaf) = _dropForAlice(type(uint256).max);
         vm.warp(UNLOCK_AT + 123);
         vm.recordLogs();
-        _claimRoot(alice, type(uint256).max);
+        vm.prank(alice);
+        single.claim(type(uint256).max, leaf, _none());
         Vm.Log[] memory logs = vm.getRecordedLogs();
 
         assertEq(logs.length, 1);
-        assertEq(logs[0].emitter, address(drop));
+        assertEq(logs[0].emitter, address(single));
         assertEq(logs[0].topics.length, 4);
         assertEq(logs[0].topics[0], keccak256("DropClaimed(uint8,uint256,address,bytes32,uint64)"));
         assertEq(logs[0].topics[1], bytes32(uint256(2)));
         assertEq(logs[0].topics[2], bytes32(type(uint256).max));
         assertEq(logs[0].topics[3], bytes32(uint256(uint160(alice))));
-        assertEq(logs[0].data, abi.encode(PRODUCTION_ROOT, UNLOCK_AT + 123));
+        assertEq(logs[0].data, abi.encode(leaf, UNLOCK_AT + 123));
     }
 
     /// @dev The return order of `claimRecord` is (claimant, leaf, claimedAt), read here as raw words.
     function test_claimRecord_rawReturnLayout() public {
+        (TimeLockMerkleDropH02 single, bytes32 leaf) = _dropForAlice(4);
         vm.warp(UNLOCK_AT);
-        _claimRoot(alice, 4);
-        (bool ok, bytes memory out) = address(drop).staticcall(abi.encodeWithSignature("claimRecord(uint256)", 4));
+        vm.prank(alice);
+        single.claim(4, leaf, _none());
+        (bool ok, bytes memory out) = address(single).staticcall(abi.encodeWithSignature("claimRecord(uint256)", 4));
         assertTrue(ok);
-        assertEq(out, abi.encode(alice, PRODUCTION_ROOT, UNLOCK_AT));
+        assertEq(out, abi.encode(alice, leaf, UNLOCK_AT));
     }
 
     // ───────────────────────────────────────────── raw calldata ─────────────────────────────────────────────
@@ -108,6 +112,7 @@ contract TimeLockMerkleDropH02AdversarialTest is DropFixture {
         return selector == TimeLockMerkleDropH02.claim.selector || selector == TimeLockMerkleDropH02.verifyLeaf.selector
             || selector == TimeLockMerkleDropH02.sweepAfterExpiry.selector
             || selector == TimeLockMerkleDropH02.claimRecord.selector
+            || selector == TimeLockMerkleDropH02.isBoundLeaf.selector
             || selector == TimeLockMerkleDropH02.isClaimed.selector
             || selector == TimeLockMerkleDropH02.isWindowOpen.selector
             || selector == TimeLockMerkleDropH02.symbol.selector
@@ -168,30 +173,32 @@ contract TimeLockMerkleDropH02AdversarialTest is DropFixture {
     }
 
     function test_claim_malformedProofCalldataReverts() public {
+        (TimeLockMerkleDropH02 single, bytes32 leaf) = _dropForAlice(0);
         vm.warp(UNLOCK_AT);
         bytes4 selector = TimeLockMerkleDropH02.claim.selector;
         bytes[5] memory calls = [
             abi.encodePacked(selector),
             // No proof argument at all.
-            abi.encodePacked(selector, uint256(0), PRODUCTION_ROOT),
+            abi.encodePacked(selector, uint256(0), leaf),
             // The proof's offset points past the calldata.
-            abi.encodePacked(selector, uint256(0), PRODUCTION_ROOT, uint256(0x1000)),
+            abi.encodePacked(selector, uint256(0), leaf, uint256(0x1000)),
             // The proof claims one element more than is supplied.
-            abi.encodePacked(selector, uint256(0), PRODUCTION_ROOT, uint256(0x60), uint256(1)),
+            abi.encodePacked(selector, uint256(0), leaf, uint256(0x60), uint256(1)),
             // The proof claims 2**256 - 1 elements.
-            abi.encodePacked(selector, uint256(0), PRODUCTION_ROOT, uint256(0x60), type(uint256).max)
+            abi.encodePacked(selector, uint256(0), leaf, uint256(0x60), type(uint256).max)
         ];
         for (uint256 i; i < calls.length; ++i) {
-            (bool ok,) = address(drop).call(calls[i]);
+            vm.prank(alice);
+            (bool ok,) = address(single).call(calls[i]);
             assertFalse(ok, "malformed claim accepted");
         }
-        _assertUnclaimed(drop, 0);
+        _assertUnclaimed(single, 0);
 
         // The same encoding, well formed, is accepted: the calls above failed for their defect only.
-        (bool good,) =
-            address(drop).call(abi.encodePacked(selector, uint256(0), PRODUCTION_ROOT, uint256(0x60), uint256(0)));
+        vm.prank(alice);
+        (bool good,) = address(single).call(abi.encodePacked(selector, uint256(0), leaf, uint256(0x60), uint256(0)));
         assertTrue(good);
-        assertTrue(drop.isClaimed(0));
+        assertTrue(single.isClaimed(0));
     }
 
     function test_sweep_rejectsAnAddressWithDirtyUpperBits() public {
@@ -223,25 +230,29 @@ contract TimeLockMerkleDropH02AdversarialTest is DropFixture {
 
     /// @dev `claimedAt` is a uint64, the window is not: a time that only looks open after truncation is shut.
     function test_window_doesNotReopenWhenTheTimeWrapsUint64() public {
+        (TimeLockMerkleDropH02 single, bytes32 leaf) = _dropForAlice(0);
         uint256 aliased = UNLOCK_AT + (uint256(1) << 64);
         vm.warp(aliased);
         assertEq(uint64(block.timestamp), UNLOCK_AT);
-        assertFalse(drop.isWindowOpen());
+        assertFalse(single.isWindowOpen());
         vm.expectRevert(TimeLockMerkleDropH02.DropExpired.selector);
-        drop.claim(0, PRODUCTION_ROOT, _none());
+        vm.prank(alice);
+        single.claim(0, leaf, _none());
     }
 
     /// @dev Around both edges of the window a claim works exactly while it is open, a sweep only after it.
     function testFuzz_claimAndSweepAreNeverBothOpen(uint256 timestamp, bool nearUnlock) public {
+        (TimeLockMerkleDropH02 single, bytes32 leaf) = _dropForAlice(0);
         uint256 edge = nearUnlock ? UNLOCK_AT : EXPIRES_AT;
         timestamp = bound(timestamp, edge - 3, edge + 3);
-        vm.deal(address(drop), 1 ether);
+        vm.deal(address(single), 1 ether);
         vm.warp(timestamp);
-        bool open = drop.isWindowOpen();
+        bool open = single.isWindowOpen();
 
-        (bool claimed,) = address(drop).call(abi.encodeCall(TimeLockMerkleDropH02.claim, (0, PRODUCTION_ROOT, _none())));
+        vm.prank(alice);
+        (bool claimed,) = address(single).call(abi.encodeCall(TimeLockMerkleDropH02.claim, (0, leaf, _none())));
         vm.prank(OWNER);
-        (bool swept,) = address(drop).call(abi.encodeCall(TimeLockMerkleDropH02.sweepAfterExpiry, (payable(alice))));
+        (bool swept,) = address(single).call(abi.encodeCall(TimeLockMerkleDropH02.sweepAfterExpiry, (payable(alice))));
 
         assertEq(claimed, open, "claim disagrees with isWindowOpen");
         assertFalse(claimed && swept, "both open");
@@ -252,10 +263,12 @@ contract TimeLockMerkleDropH02AdversarialTest is DropFixture {
 
     /// @dev A claim writes its bitmap word and its own two-slot record, once each, and nothing else.
     function testFuzz_claim_writesOnlyItsOwnSlots(uint256 index) public {
+        (TimeLockMerkleDropH02 single, bytes32 leaf) = _dropForAlice(index);
         vm.warp(UNLOCK_AT);
         vm.record();
-        _claimRoot(alice, index);
-        (, bytes32[] memory writes) = vm.accesses(address(drop));
+        vm.prank(alice);
+        single.claim(index, leaf, _none());
+        (, bytes32[] memory writes) = vm.accesses(address(single));
 
         bytes32 word = keccak256(abi.encode(index >> 8, BITMAP_SLOT));
         uint256 recordSlot = uint256(keccak256(abi.encode(index, RECORDS_SLOT)));
@@ -264,7 +277,7 @@ contract TimeLockMerkleDropH02AdversarialTest is DropFixture {
             uint256 slot = uint256(writes[i]);
             assertTrue(writes[i] == word || slot == recordSlot || slot == recordSlot + 1, "foreign slot written");
         }
-        assertEq(uint256(vm.load(address(drop), word)), uint256(1) << (index % 256));
+        assertEq(uint256(vm.load(address(single), word)), uint256(1) << (index % 256));
     }
 
     /// @dev The owner's only function touches the reentrancy status and no claim, and leaves it released.
@@ -352,53 +365,68 @@ contract TimeLockMerkleDropH02AdversarialTest is DropFixture {
 
     // ───────────────────────────────────────── a failed claim costs nothing ─────────────────────────────────────────
 
-    /// @dev Refused before unlock and refused for a bad proof, an index is still claimable, by the same caller.
+    /// @dev Refused before unlock, for a bad proof and for someone else's leaf, an index is still claimable
+    /// by its own claimant.
     function test_claim_failedAttemptsDoNotConsumeTheIndex() public {
-        vm.startPrank(alice);
+        (TimeLockMerkleDropH02 single, bytes32 leaf) = _dropForAlice(5);
         vm.warp(UNLOCK_AT - 1);
         vm.expectRevert(TimeLockMerkleDropH02.NotYetUnlocked.selector);
-        drop.claim(5, PRODUCTION_ROOT, _none());
+        vm.prank(alice);
+        single.claim(5, leaf, _none());
 
         vm.warp(UNLOCK_AT);
         vm.expectRevert(TimeLockMerkleDropH02.InvalidProof.selector);
-        drop.claim(5, bytes32(0), _none());
+        vm.prank(alice);
+        single.claim(5, bytes32(0), _none());
+        vm.expectRevert(TimeLockMerkleDropH02.InvalidProof.selector);
+        vm.prank(bob);
+        single.claim(5, leaf, _none());
 
-        drop.claim(5, PRODUCTION_ROOT, _none());
-        vm.stopPrank();
-        _assertRecord(drop, 5, alice, PRODUCTION_ROOT, UNLOCK_AT);
+        vm.prank(alice);
+        single.claim(5, leaf, _none());
+        _assertRecord(single, 5, alice, leaf, UNLOCK_AT);
     }
 
     // ───────────────────────────────────────── trees of every shape ─────────────────────────────────────────
 
-    /// @dev Any leaf of a tree of 1 to 40 leaves claims; the same proof with a leaf from outside does not.
+    /// @dev Any leaf of a tree of 1 to 40 leaves, one account per leaf, claims for its account. The same
+    /// proof with a correctly formed leaf from outside the tree does not.
     /// forge-config: default.fuzz.runs = 256
-    function testFuzz_claim_anyTreeSize(uint256 size, uint256 position, bytes32 seed) public {
+    function testFuzz_claim_anyTreeSize(uint256 size, uint256 position, uint256 encoding, bytes32 seed) public {
         size = bound(size, 1, 40);
         position = bound(position, 0, size - 1);
+        encoding = bound(encoding, 0, ENCODINGS - 1);
         bytes32[] memory tree = new bytes32[](size);
         for (uint256 i; i < size; ++i) {
-            tree[i] = keccak256(abi.encode(seed, i));
+            tree[i] = _boundLeaf(encoding, i, _account(seed, i));
         }
         bytes32[] memory proof = MerkleTreeLib.proof(tree, position);
         TimeLockMerkleDropH02 sized = _deployWithRoot(MerkleTreeLib.root(tree));
         vm.warp(UNLOCK_AT);
 
-        bytes32 outsider = keccak256(abi.encode(seed, size));
-        assertFalse(sized.verifyLeaf(outsider, proof));
+        address outsider = _account(seed, size);
+        bytes32 outside = _boundLeaf(encoding, position, outsider);
+        assertFalse(sized.verifyLeaf(outside, proof));
         vm.expectRevert(TimeLockMerkleDropH02.InvalidProof.selector);
-        sized.claim(position, outsider, proof);
+        vm.prank(outsider);
+        sized.claim(position, outside, proof);
 
+        address claimant = _account(seed, position);
         assertTrue(sized.verifyLeaf(tree[position], proof));
-        vm.prank(alice);
+        vm.prank(claimant);
         sized.claim(position, tree[position], proof);
-        _assertRecord(sized, position, alice, tree[position], UNLOCK_AT);
+        _assertRecord(sized, position, claimant, tree[position], UNLOCK_AT);
+    }
+
+    function _account(bytes32 seed, uint256 i) internal pure returns (address) {
+        return address(uint160(uint256(keccak256(abi.encode(seed, i)))));
     }
 
     /// @dev Proofs far deeper than any real tree still verify, and fail with their last step removed.
     /// forge-config: default.fuzz.runs = 256
     function testFuzz_claim_deepProofs(uint256 depth, bytes32 seed) public {
         depth = bound(depth, 1, 256);
-        bytes32 leaf = keccak256(abi.encode(seed));
+        bytes32 leaf = _boundLeaf(0, 0, alice);
         bytes32 node = leaf;
         bytes32[] memory proof = new bytes32[](depth);
         for (uint256 i; i < depth; ++i) {
@@ -413,8 +441,10 @@ contract TimeLockMerkleDropH02AdversarialTest is DropFixture {
             shorter[i] = proof[i];
         }
         vm.expectRevert(TimeLockMerkleDropH02.InvalidProof.selector);
+        vm.prank(alice);
         deep.claim(0, leaf, shorter);
 
+        vm.prank(alice);
         deep.claim(0, leaf, proof);
         assertTrue(deep.isClaimed(0));
     }
